@@ -54,6 +54,36 @@ def _range_args(value: object, literal: Callable[[RangeBound], str]) -> str:
     return f"{literal(value.min)}, {literal(value.max)}"
 
 
+def _membership_clause(
+    where: FilterCondition,
+    is_in: Callable[[str], str],
+    is_null: str,
+    not_null: str,
+) -> str:
+    # Nulls are handled explicitly, as in the widget's `_evaluate_condition`,
+    # because each backend treats them differently in `is_in`.
+    values = where.value
+    has_null = False
+    if isinstance(values, (list, tuple)):
+        has_null = None in values
+        values = type(values)(v for v in values if v is not None)
+    matches = f"({is_in(_list_of_strings(values))})"
+    negated = (where.operator == "not_in") != where.negate
+    if has_null:
+        if negated:
+            return f"(~{matches} & {not_null})"
+        return f"({matches} | {is_null})"
+    return f"(~{matches} | {is_null})" if negated else matches
+
+
+def _empty_clause(
+    where: FilterCondition, col: str, is_null: str, not_null: str
+) -> str:
+    if where.negate:
+        return f'(({col} != "") | {is_null})'
+    return f'(({col} == "") & {not_null})'
+
+
 def _pandas_comparison_literal(value: object) -> str:
     if isinstance(value, datetime.datetime):
         return f'pd.Timestamp("{value.isoformat()}")'
@@ -87,8 +117,12 @@ def python_print_pandas(
         elif operator == "ends_with":
             result = f'{col}.fillna("").str.endswith({_as_literal(value)})'
         elif operator == "in" or operator == "not_in":
-            expr = f"{col}.isin({_list_of_strings(value)})"
-            result = expr if operator == "in" else f"~{expr}"
+            return _membership_clause(
+                where,
+                lambda values: f"{col}.isin({values})",
+                f"{col}.isna()",
+                f"{col}.notna()",
+            )
         elif operator == "is_null":
             result = f"{col}.isna()"
         elif operator == "is_not_null":
@@ -101,7 +135,7 @@ def python_print_pandas(
             args = _range_args(value, _pandas_comparison_literal)
             result = f"{col}.between({args})"
         elif operator == "is_empty":
-            result = f"({col} == '')"
+            return _empty_clause(where, col, f"{col}.isna()", f"{col}.notna()")
         else:
             raise ValueError(f"Unknown operator: {operator}")
 
@@ -365,8 +399,12 @@ def python_print_polars(
         elif operator == "ends_with":
             result = f'{col}.fill_null("").str.ends_with({_as_literal(value)})'
         elif operator == "in" or operator == "not_in":
-            expr = f"{col}.is_in({_list_of_strings(value)})"
-            result = expr if operator == "in" else f"~{expr}"
+            return _membership_clause(
+                where,
+                lambda values: f"{col}.is_in({values})",
+                f"{col}.is_null()",
+                f"{col}.is_not_null()",
+            )
         elif operator == "is_null":
             result = f"{col}.is_null()"
         elif operator == "is_not_null":
@@ -379,7 +417,9 @@ def python_print_polars(
             args = _range_args(value, _polars_comparison_literal)
             result = f"{col}.is_between({args})"
         elif operator == "is_empty":
-            result = f'({col} == "")'
+            return _empty_clause(
+                where, col, f"{col}.is_null()", f"{col}.is_not_null()"
+            )
         else:
             raise ValueError(f"Unknown operator: {operator}")
 
@@ -635,8 +675,12 @@ def python_print_ibis(
         elif operator == "ends_with":
             result = f'({col}.fill_null("").endswith({_as_literal(value)}))'
         elif operator == "in" or operator == "not_in":
-            expr = f"({col}.isin({_list_of_strings(value)}))"
-            result = expr if operator == "in" else f"~{expr}"
+            return _membership_clause(
+                where,
+                lambda values: f"{col}.isin({values})",
+                f"{col}.isnull()",
+                f"{col}.notnull()",
+            )
         elif operator == "is_null":
             result = f"({col}.isnull())"
         elif operator == "is_not_null":
@@ -653,7 +697,9 @@ def python_print_ibis(
                     f"between requires RangeValue, got {type(value)}"
                 )
         elif operator == "is_empty":
-            result = f'({col} == "")'
+            return _empty_clause(
+                where, col, f"{col}.isnull()", f"{col}.notnull()"
+            )
         else:
             raise ValueError(f"Unknown operator: {operator}")
 
